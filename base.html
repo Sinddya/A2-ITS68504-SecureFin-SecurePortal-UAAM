@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SecureFin UAAM</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #f3f5f8; margin: 0; color: #1f2937; }
+    nav { background: #0f172a; color: #fff; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; }
+    nav a { color: #93c5fd; margin-left: 16px; text-decoration: none; font-size: 14px; }
+    .box { max-width: 760px; margin: 32px auto; background: #fff; padding: 24px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
+    input, select, button { width: 100%; padding: 9px; margin: 6px 0 14px; border-radius: 5px; border: 1px solid #cbd5e1; box-sizing: border-box; }
+    button { background: #0f172a; color: #fff; border: none; cursor: pointer; font-weight: bold; }
+    button:hover { background: #1e293b; }
+    .msg { padding: 10px 12px; border-radius: 5px; margin-bottom: 14px; }
+    .danger { background: #fee2e2; color: #991b1b; }
+    .success { background: #dcfce7; color: #166534; }
+    .warning, .info { background: #fef3c7; color: #92400e; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px; }
+    th, td { border: 1px solid #e2e8f0; padding: 8px; text-align: left; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <nav>
+    <strong>SecureFin Portal — UAAM</strong>
+    <div>
+      <a href="{{ url_for('register') }}">Register</a>
+    </div>
+  </nav>
+  <div class="box">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for cat, text in messages %}
+        <div class="msg {{ cat }}">{{ text }}</div>
+      {% endfor %}
+    {% endwith %}
+    {% if error_msg %}
+      <div class="msg danger"><strong>{{ error_msg }}</strong></div>
+    {% endif %}
+    {% block content %}{% endblock %}
+  </div>
+</body>
+</html>
