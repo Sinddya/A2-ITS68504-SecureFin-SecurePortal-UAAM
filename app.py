@@ -94,6 +94,17 @@ def current_db_user():
         return conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
 
 
+def login_required(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        user = current_db_user()
+        if not user:
+            flash("Please sign in first.", "warning")
+            return redirect(url_for("login"))
+        return func(*args, **kwargs)
+    return wrapper
+
+
 def validate_password(password):
     if len(password) < 10:
         return "Password must be at least 10 characters long."
@@ -106,7 +117,9 @@ def validate_password(password):
 
 @app.route("/")
 def index():
-    return redirect(url_for("register"))
+    if current_db_user():
+        return redirect(url_for("dashboard"))
+    return redirect(url_for("login"))
 
 
 @app.route("/register", methods=["GET", "POST"])
@@ -141,12 +154,80 @@ def register():
                 conn.commit()
             write_audit_log("USER_REGISTERED", username, f"email={email} role=Customer")
             flash("Account created as Customer. You can sign in now.", "success")
-            return redirect(url_for("register"))
+            return redirect(url_for("login"))
         except sqlite3.IntegrityError:
             write_audit_log("REGISTER_CONFLICT", username or "unknown", "duplicate username/email")
             flash("Unable to register with those details.", "danger")
 
     return render_template("register.html")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+
+        with get_db() as conn:
+            user = conn.execute(
+                "SELECT * FROM users WHERE username = ?", (username,)
+            ).fetchone()
+
+            if user and user["locked_until"]:
+                lock_dt = datetime.fromisoformat(user["locked_until"])
+                if utc_now() < lock_dt:
+                    write_audit_log("LOGIN_LOCKED", username, "account temporarily locked")
+                    flash("Too many failed attempts. Try again in a few minutes.", "danger")
+                    return render_template("login.html")
+
+            if user and check_password_hash(user["password_hash"], password):
+                conn.execute(
+                    "UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?",
+                    (user["id"],),
+                )
+                conn.commit()
+
+                session.clear()
+                session.permanent = True
+                session["user_id"] = user["id"]
+                session["username"] = user["username"]
+                session["role"] = user["role"]
+                write_audit_log("LOGIN_SUCCESS", user["username"], f"role={user['role']}")
+                return redirect(url_for("dashboard"))
+
+            if user:
+                attempts = user["failed_attempts"] + 1
+                locked_until = None
+                if attempts >= MAX_FAILED_ATTEMPTS:
+                    locked_until = (utc_now() + timedelta(minutes=LOCK_MINUTES)).isoformat()
+                    write_audit_log("ACCOUNT_LOCKED", username, f"failed_attempts={attempts}")
+                conn.execute(
+                    "UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?",
+                    (attempts, locked_until, user["id"]),
+                )
+                conn.commit()
+
+            write_audit_log("LOGIN_FAILED", username or "unknown", "invalid credentials")
+            flash("Invalid username or password.", "danger")
+
+    return render_template("login.html")
+
+
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    user = current_db_user()
+    return render_template("dashboard.html", user=user)
+
+
+@app.route("/logout")
+@login_required
+def logout():
+    username = session.get("username", "unknown")
+    session.clear()
+    write_audit_log("LOGOUT", username, "session cleared")
+    flash("Signed out.", "info")
+    return redirect(url_for("login"))
 
 
 init_db()
