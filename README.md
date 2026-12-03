@@ -18,3 +18,10 @@ Prototype of a secure User Authentication & Authorisation module for SecureFin's
 3. `python app.py`, then open http://127.0.0.1:5000
 
 *(Work in progress — features are added in stages.)*
+
+## Setup
+1. Get the files; on the Github repo, click code then download the zip file. Once downloaded, unzip it.
+2. Install Spyder to your device (laptop or computer)
+3. After installation. Now, in Spyder's Python console, run `%pip install -r requirements.txt`
+4.  Then set up `.env.`. Proceeding this, copy `.env.example` to `.env.`. On Windows OS use `copy .env.example .env` in Command Prompt.
+5.  Lastly, how to run. Open `app.py` in Spyder, then, press the run button. Once done, proceed to `http://127.0.0.1:5000` on your own device.
