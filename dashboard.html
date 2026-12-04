@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block content %}
+  <h2>Dashboard</h2>
+  <p>Signed in as <strong>{{ user["username"] }}</strong> | Role: <strong>{{ user["role"] }}</strong></p>
+  <p>Email: {{ user["email"] }}</p>
+  <p>Sample Account Balance: <strong>{{ user["sample_balance"] }}</strong></p>
+{% endblock %}
