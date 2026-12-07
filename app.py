@@ -105,6 +105,26 @@ def login_required(func):
     return wrapper
 
 
+def roles_required(*allowed_roles):
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            user = current_db_user()
+            if not user:
+                flash("Please sign in first.", "warning")
+                return redirect(url_for("login"))
+            if user["role"] not in allowed_roles:
+                write_audit_log(
+                    "ACCESS_DENIED",
+                    user["username"],
+                    f"role={user['role']} attempted route={request.path}",
+                )
+                abort(403)
+            return func(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
 def validate_password(password):
     if len(password) < 10:
         return "Password must be at least 10 characters long."
@@ -187,13 +207,15 @@ def login():
                 )
                 conn.commit()
 
+                otp_code = f"{secrets.randbelow(1000000):06d}"
                 session.clear()
-                session.permanent = True
-                session["user_id"] = user["id"]
-                session["username"] = user["username"]
-                session["role"] = user["role"]
-                write_audit_log("LOGIN_SUCCESS", user["username"], f"role={user['role']}")
-                return redirect(url_for("dashboard"))
+                session["pending_user_id"] = user["id"]
+                session["pending_otp"] = otp_code
+                session["pending_otp_expires"] = (utc_now() + timedelta(minutes=5)).isoformat()
+                session["demo_otp_hint"] = otp_code  # Shown in demo UI (no email service wired)
+
+                write_audit_log("LOGIN_STEP1_OK", username, "awaiting second verification step")
+                return redirect(url_for("verify_code"))
 
             if user:
                 attempts = user["failed_attempts"] + 1
@@ -213,11 +235,69 @@ def login():
     return render_template("login.html")
 
 
+@app.route("/verify-code", methods=["GET", "POST"])
+def verify_code():
+    pending_user_id = session.get("pending_user_id")
+    pending_otp = session.get("pending_otp")
+    expires_str = session.get("pending_otp_expires")
+    demo_hint = session.get("demo_otp_hint")
+
+    if not pending_user_id or not pending_otp or not expires_str:
+        return redirect(url_for("login"))
+
+    if request.method == "POST":
+        entered_code = request.form.get("code", "").strip()
+        if utc_now() > datetime.fromisoformat(expires_str):
+            session.clear()
+            flash("Verification code expired. Please sign in again.", "warning")
+            return redirect(url_for("login"))
+
+        if secrets.compare_digest(entered_code, pending_otp):
+            with get_db() as conn:
+                user = conn.execute(
+                    "SELECT * FROM users WHERE id = ?", (pending_user_id,)
+                ).fetchone()
+            if not user:
+                session.clear()
+                return redirect(url_for("login"))
+
+            session.clear()
+            session.permanent = True
+            session["user_id"] = user["id"]
+            session["username"] = user["username"]
+            session["role"] = user["role"]
+            write_audit_log("LOGIN_SUCCESS", user["username"], f"role={user['role']}")
+            return redirect(url_for("dashboard"))
+
+        write_audit_log("OTP_FAILED", f"user_id={pending_user_id}", "wrong verification code")
+        flash("Incorrect 6-digit code.", "danger")
+
+    return render_template("verify_code.html", demo_hint=demo_hint)
+
+
 @app.route("/dashboard")
 @login_required
 def dashboard():
     user = current_db_user()
-    return render_template("dashboard.html", user=user)
+    all_users = []
+    if user["role"] in ("System_Admin", "Support_Staff"):
+        with get_db() as conn:
+            # No sample_balance here: least privilege
+            all_users = conn.execute(
+                "SELECT id, username, email, role, failed_attempts FROM users ORDER BY id"
+            ).fetchall()
+    return render_template("dashboard.html", user=user, all_users=all_users, valid_roles=VALID_ROLES)
+
+
+@app.route("/support-only")
+@roles_required("Support_Staff", "System_Admin")
+def support_only():
+    user = current_db_user()
+    with get_db() as conn:
+        customers = conn.execute(
+            "SELECT id, username, email, role FROM users WHERE role = 'Customer' ORDER BY id"
+        ).fetchall()
+    return render_template("dashboard.html", user=user, customers_view=customers, valid_roles=VALID_ROLES)
 
 
 @app.route("/logout")
@@ -228,6 +308,16 @@ def logout():
     write_audit_log("LOGOUT", username, "session cleared")
     flash("Signed out.", "info")
     return redirect(url_for("login"))
+
+
+@app.errorhandler(403)
+def forbidden(_error):
+    return render_template("base.html", error_msg="403 Forbidden: You do not have permission for this page."), 403
+
+
+@app.errorhandler(404)
+def not_found(_error):
+    return render_template("base.html", error_msg="404 Not Found."), 404
 
 
 init_db()
