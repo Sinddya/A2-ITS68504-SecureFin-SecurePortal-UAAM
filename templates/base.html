@@ -27,6 +27,7 @@
     <div>
       {% if session.get("user_id") %}
         <a href="{{ url_for('dashboard') }}">Dashboard</a>
+        <a href="{{ url_for('support_only') }}">Support Lookup</a>
         <a href="{{ url_for('logout') }}">Logout</a>
       {% else %}
         <a href="{{ url_for('login') }}">Login</a>

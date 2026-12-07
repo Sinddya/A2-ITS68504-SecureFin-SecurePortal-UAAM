@@ -2,6 +2,30 @@
 {% block content %}
   <h2>Dashboard</h2>
   <p>Signed in as <strong>{{ user["username"] }}</strong> | Role: <strong>{{ user["role"] }}</strong></p>
-  <p>Email: {{ user["email"] }}</p>
-  <p>Sample Account Balance: <strong>{{ user["sample_balance"] }}</strong></p>
+
+  {% if user["role"] == "Customer" %}
+    <p>Email: {{ user["email"] }}</p>
+    <p>Sample Account Balance: <strong>{{ user["sample_balance"] }}</strong></p>
+  {% endif %}
+
+  {% if customers_view %}
+    <h3>Customer Directory (Balances Hidden for Least Privilege)</h3>
+    <table>
+      <tr><th>ID</th><th>Username</th><th>Email</th><th>Role</th></tr>
+      {% for c in customers_view %}
+        <tr><td>{{ c["id"] }}</td><td>{{ c["username"] }}</td><td>{{ c["email"] }}</td><td>{{ c["role"] }}</td></tr>
+      {% endfor %}
+    </table>
+  {% endif %}
+
+  {% if all_users %}
+    <h3>Users Overview</h3>
+    <table>
+      <tr><th>ID</th><th>Username</th><th>Email</th><th>Role</th><th>Failed Logins</th></tr>
+      {% for u in all_users %}
+        <tr><td>{{ u["id"] }}</td><td>{{ u["username"] }}</td><td>{{ u["email"] }}</td><td>{{ u["role"] }}</td><td>{{ u["failed_attempts"] }}</td></tr>
+      {% endfor %}
+    </table>
+  {% endif %}
+
 {% endblock %}
