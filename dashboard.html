@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block content %}
+  <h2>Dashboard</h2>
+  <p>Signed in as <strong>{{ user["username"] }}</strong> | Role: <strong>{{ user["role"] }}</strong></p>
+
+  {% if user["role"] == "Customer" %}
+    <p>Email: {{ user["email"] }}</p>
+    <p>Sample Account Balance: <strong>{{ user["sample_balance"] }}</strong></p>
+  {% endif %}
+
+  {% if customers_view %}
+    <h3>Customer Directory (Balances Hidden for Least Privilege)</h3>
+    <table>
+      <tr><th>ID</th><th>Username</th><th>Email</th><th>Role</th></tr>
+      {% for c in customers_view %}
+        <tr><td>{{ c["id"] }}</td><td>{{ c["username"] }}</td><td>{{ c["email"] }}</td><td>{{ c["role"] }}</td></tr>
+      {% endfor %}
+    </table>
+  {% endif %}
+
+  {% if all_users %}
+    <h3>Users Overview</h3>
+    <table>
+      <tr><th>ID</th><th>Username</th><th>Email</th><th>Role</th><th>Failed Logins</th></tr>
+      {% for u in all_users %}
+        <tr><td>{{ u["id"] }}</td><td>{{ u["username"] }}</td><td>{{ u["email"] }}</td><td>{{ u["role"] }}</td><td>{{ u["failed_attempts"] }}</td></tr>
+      {% endfor %}
+    </table>
+  {% endif %}
+
+  {% if user["role"] == "System_Admin" and not customers_view %}
+    <h3>Change User Role (Requires Re-Authentication)</h3>
+    <form method="POST">
+      <label>Target User ID</label>
+      <input type="number" name="target_user_id" required />
+      <label>New Role</label>
+      <select name="new_role">
+        {% for r in valid_roles %}
+          <option value="{{ r }}">{{ r }}</option>
+        {% endfor %}
+      </select>
+      <label>Confirm Your Admin Password</label>
+      <input type="password" name="confirm_password" required />
+      <button type="submit">Update Role</button>
+    </form>
+
+    <h3>Recent Audit Log</h3>
+    <pre>{{ "".join(recent_logs) }}</pre>
+  {% endif %}
+{% endblock %}

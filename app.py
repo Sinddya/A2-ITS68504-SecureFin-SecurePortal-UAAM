@@ -135,6 +135,13 @@ def validate_password(password):
     return None
 
 
+@app.after_request
+def set_security_headers(response):
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
 @app.route("/")
 def index():
     if current_db_user():
@@ -275,18 +282,64 @@ def verify_code():
     return render_template("verify_code.html", demo_hint=demo_hint)
 
 
-@app.route("/dashboard")
+@app.route("/dashboard", methods=["GET", "POST"])
 @login_required
 def dashboard():
     user = current_db_user()
     all_users = []
-    if user["role"] in ("System_Admin", "Support_Staff"):
-        with get_db() as conn:
+
+    with get_db() as conn:
+        if user["role"] == "System_Admin" and request.method == "POST":
+            target_id = request.form.get("target_user_id", "").strip()
+            new_role = request.form.get("new_role", "").strip()
+            confirm_password = request.form.get("confirm_password", "")
+
+            # Re-authentication check before sensitive role change
+            if not check_password_hash(user["password_hash"], confirm_password):
+                write_audit_log(
+                    "REAUTH_FAILED",
+                    user["username"],
+                    f"attempted role change on user_id={target_id}",
+                )
+                flash("Re-authentication failed. Role was not changed.", "danger")
+            elif new_role not in VALID_ROLES:
+                flash("Invalid role selected.", "danger")
+            else:
+                target = conn.execute(
+                    "SELECT id, username, role FROM users WHERE id = ?", (target_id,)
+                ).fetchone()
+                if target:
+                    conn.execute(
+                        "UPDATE users SET role = ? WHERE id = ?", (new_role, target["id"])
+                    )
+                    conn.commit()
+                    write_audit_log(
+                        "ROLE_CHANGED",
+                        user["username"],
+                        f"target={target['username']} old_role={target['role']} new_role={new_role}",
+                    )
+                    flash(f"Updated {target['username']} to {new_role}.", "success")
+                else:
+                    flash("User not found.", "danger")
+
+        if user["role"] in ("System_Admin", "Support_Staff"):
             # No sample_balance here: least privilege
             all_users = conn.execute(
                 "SELECT id, username, email, role, failed_attempts FROM users ORDER BY id"
             ).fetchall()
-    return render_template("dashboard.html", user=user, all_users=all_users, valid_roles=VALID_ROLES)
+
+    recent_logs = []
+    if user["role"] == "System_Admin" and os.path.exists(AUDIT_LOG_FILE):
+        with open(AUDIT_LOG_FILE, "r", encoding="utf-8") as log_file:
+            recent_logs = log_file.readlines()[-20:]
+
+    return render_template(
+        "dashboard.html",
+        user=user,
+        all_users=all_users,
+        valid_roles=VALID_ROLES,
+        recent_logs=recent_logs,
+    )
 
 
 @app.route("/support-only")
