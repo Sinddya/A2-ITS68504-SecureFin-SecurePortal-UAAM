@@ -28,4 +28,23 @@
     </table>
   {% endif %}
 
+  {% if user["role"] == "System_Admin" and not customers_view %}
+    <h3>Change User Role (Requires Re-Authentication)</h3>
+    <form method="POST">
+      <label>Target User ID</label>
+      <input type="number" name="target_user_id" required />
+      <label>New Role</label>
+      <select name="new_role">
+        {% for r in valid_roles %}
+          <option value="{{ r }}">{{ r }}</option>
+        {% endfor %}
+      </select>
+      <label>Confirm Your Admin Password</label>
+      <input type="password" name="confirm_password" required />
+      <button type="submit">Update Role</button>
+    </form>
+
+    <h3>Recent Audit Log</h3>
+    <pre>{{ "".join(recent_logs) }}</pre>
+  {% endif %}
 {% endblock %}
