@@ -2,11 +2,12 @@
 {% block content %}
   <h2>Register Customer Account</h2>
   <form method="POST">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
     <label>Username (3-20 letters, numbers, or _)</label>
     <input type="text" name="username" required />
     <label>Email</label>
     <input type="email" name="email" required />
-    <label>Password (min 12 chars, upper, lower, number, symbol)</label>
+    <label>Password (min 10 chars, upper, lower, number, symbol)</label>
     <input type="password" name="password" required />
     <button type="submit">Create Account</button>
   </form>

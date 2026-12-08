@@ -16,6 +16,9 @@
     .danger { background: #fee2e2; color: #991b1b; }
     .success { background: #dcfce7; color: #166534; }
     .warning, .info { background: #fef3c7; color: #92400e; }
+    form.inline { display: inline; }
+    .linkbtn { width: auto; display: inline; background: none; border: none; color: #93c5fd; margin: 0 0 0 16px; padding: 0; font-size: 14px; font-weight: normal; }
+    .linkbtn:hover { background: none; text-decoration: underline; }
     table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px; }
     th, td { border: 1px solid #e2e8f0; padding: 8px; text-align: left; }
     pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
@@ -28,7 +31,10 @@
       {% if session.get("user_id") %}
         <a href="{{ url_for('dashboard') }}">Dashboard</a>
         <a href="{{ url_for('support_only') }}">Support Lookup</a>
-        <a href="{{ url_for('logout') }}">Logout</a>
+        <form method="POST" action="{{ url_for('logout') }}" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+          <button type="submit" class="linkbtn">Logout</button>
+        </form>
       {% else %}
         <a href="{{ url_for('login') }}">Login</a>
         <a href="{{ url_for('register') }}">Register</a>

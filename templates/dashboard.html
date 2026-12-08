@@ -31,6 +31,7 @@
   {% if user["role"] == "System_Admin" and not customers_view %}
     <h3>Change User Role (Requires Re-Authentication)</h3>
     <form method="POST">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
       <label>Target User ID</label>
       <input type="number" name="target_user_id" required />
       <label>New Role</label>

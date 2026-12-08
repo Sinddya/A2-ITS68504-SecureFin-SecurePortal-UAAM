@@ -4,6 +4,8 @@ import os
 import re
 import secrets
 import sqlite3
+import time
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -22,7 +24,9 @@ app.permanent_session_lifetime = timedelta(minutes=20)
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=False,  # Set to True when running behind HTTPS/TLS
+    # Set SESSION_COOKIE_SECURE=true in .env when the app is served over HTTPS/TLS
+    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "false").lower() == "true",
+    MAX_CONTENT_LENGTH=16 * 1024,  # reject oversized requests
 )
 
 DB_NAME = os.environ.get("DATABASE_NAME", "securefin.db")
@@ -37,6 +41,8 @@ GENERIC_LOGIN_ERROR = "Invalid username or password, or the account is temporari
 DUMMY_HASH = generate_password_hash(secrets.token_hex(16))
 OTP_TTL_MINUTES = 5
 OTP_MAX_ATTEMPTS = 5
+RATE_LIMIT_MAX = 20  # POST attempts per client address per window
+RATE_LIMIT_WINDOW_SECONDS = 300
 
 
 def utc_now():
@@ -57,6 +63,21 @@ def write_audit_log(event_type, actor, details):
     )
     with open(AUDIT_LOG_FILE, "a", encoding="utf-8") as log_file:
         log_file.write(line)
+
+
+RATE_BUCKETS = defaultdict(deque)
+
+
+def rate_limited(key):
+    """Simple in-memory sliding-window limiter (per process; resets on restart)."""
+    now = time.monotonic()
+    bucket = RATE_BUCKETS[key]
+    while bucket and now - bucket[0] > RATE_LIMIT_WINDOW_SECONDS:
+        bucket.popleft()
+    if len(bucket) >= RATE_LIMIT_MAX:
+        return True
+    bucket.append(now)
+    return False
 
 
 def get_db():
@@ -179,10 +200,38 @@ def validate_password(password):
     return None
 
 
+def csrf_token():
+    """Per-session anti-CSRF token, embedded in every form."""
+    token = session.get("_csrf_token")
+    if not token:
+        token = secrets.token_hex(32)
+        session["_csrf_token"] = token
+    return token
+
+
+app.jinja_env.globals["csrf_token"] = csrf_token
+
+
+@app.before_request
+def csrf_protect():
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        sent = request.form.get("csrf_token", "").encode("utf-8")
+        expected = session.get("_csrf_token", "").encode("utf-8")
+        if not expected or not secrets.compare_digest(sent, expected):
+            write_audit_log("CSRF_FAILED", session.get("username", "anonymous"), f"path={request.path}")
+            abort(400)
+
+
 @app.after_request
 def set_security_headers(response):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
+    )
     return response
 
 
@@ -236,6 +285,9 @@ def register():
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
+        if rate_limited(f"login:{request.remote_addr}"):
+            write_audit_log("RATE_LIMITED", "anonymous", "too many login attempts from one address")
+            abort(429)
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
 
@@ -315,6 +367,9 @@ def verify_code():
             return redirect(url_for("login"))
 
         if request.method == "POST":
+            if rate_limited(f"verify:{request.remote_addr}"):
+                write_audit_log("RATE_LIMITED", f"user_id={pending['user_id']}", "too many code attempts from one address")
+                abort(429)
             entered_code = request.form.get("code", "").strip()
             if secrets.compare_digest(hash_code(entered_code, token), pending["code_hash"]):
                 user = conn.execute(
@@ -372,6 +427,11 @@ def dashboard():
                 flash("Re-authentication failed. Role was not changed.", "danger")
             elif new_role not in VALID_ROLES:
                 flash("Invalid role selected.", "danger")
+            elif not (target_id.isascii() and target_id.isdigit()):
+                flash("Invalid user ID.", "danger")
+            elif int(target_id) == user["id"]:
+                write_audit_log("ROLE_CHANGE_REJECTED", user["username"], "attempted to change own role")
+                flash("You cannot change your own role.", "danger")
             else:
                 target = conn.execute(
                     "SELECT id, username, role FROM users WHERE id = ?", (target_id,)
@@ -421,7 +481,7 @@ def support_only():
     return render_template("dashboard.html", user=user, customers_view=customers, valid_roles=VALID_ROLES)
 
 
-@app.route("/logout")
+@app.route("/logout", methods=["POST"])
 @login_required
 def logout():
     username = session.get("username", "unknown")
@@ -429,6 +489,11 @@ def logout():
     write_audit_log("LOGOUT", username, "session cleared")
     flash("Signed out.", "info")
     return redirect(url_for("login"))
+
+
+@app.errorhandler(400)
+def bad_request(_error):
+    return render_template("base.html", error_msg="400 Bad Request: the request could not be verified."), 400
 
 
 @app.errorhandler(403)
@@ -441,7 +506,17 @@ def not_found(_error):
     return render_template("base.html", error_msg="404 Not Found."), 404
 
 
+@app.errorhandler(429)
+def too_many_requests(_error):
+    return render_template("base.html", error_msg="429 Too Many Requests: please wait a few minutes and try again."), 429
+
+
+@app.errorhandler(500)
+def server_error(_error):
+    return render_template("base.html", error_msg="500 Internal Server Error. The incident has been recorded."), 500
+
+
 init_db()
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", "5000")), debug=False)

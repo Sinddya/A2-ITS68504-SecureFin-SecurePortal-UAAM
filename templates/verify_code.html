@@ -3,6 +3,7 @@
   <h2>Two-Step Verification</h2>
   <p>Enter the 6-digit verification code to finish signing in. The code expires in 5 minutes and you have 5 attempts.</p>
   <form method="POST">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
     <label>6-Digit Code</label>
     <input type="text" name="code" maxlength="6" inputmode="numeric" autocomplete="one-time-code" required />
     <button type="submit">Verify and Sign In</button>
