@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import os
 import re
 import secrets
@@ -28,15 +30,31 @@ AUDIT_LOG_FILE = os.environ.get("AUDIT_LOG_FILE", "audit.log")
 VALID_ROLES = ("Customer", "Support_Staff", "System_Admin")
 MAX_FAILED_ATTEMPTS = 5
 LOCK_MINUTES = 10
+MIN_PASSWORD_LENGTH = 12
+MAX_PASSWORD_LENGTH = 128
+GENERIC_LOGIN_ERROR = "Invalid username or password, or the account is temporarily locked."
+# Used to spend a similar amount of time for unknown usernames (prevents timing-based enumeration)
+DUMMY_HASH = generate_password_hash(secrets.token_hex(16))
+OTP_TTL_MINUTES = 5
+OTP_MAX_ATTEMPTS = 5
 
 
 def utc_now():
     return datetime.now(timezone.utc)
 
 
+def sanitize_log_value(value, max_length=200):
+    """Neutralise newlines/control characters so user input cannot forge log lines (log injection)."""
+    text = re.sub(r"[\x00-\x1f\x7f]", "_", str(value))
+    return text[:max_length]
+
+
 def write_audit_log(event_type, actor, details):
     """Append-only audit log for authentication and authorisation events."""
-    line = f"{utc_now().isoformat()} | {event_type} | actor={actor} | {details}\n"
+    line = (
+        f"{utc_now().isoformat()} | {sanitize_log_value(event_type)} | "
+        f"actor={sanitize_log_value(actor)} | {sanitize_log_value(details, 300)}\n"
+    )
     with open(AUDIT_LOG_FILE, "a", encoding="utf-8") as log_file:
         log_file.write(line)
 
@@ -65,6 +83,19 @@ def init_db():
             """
         )
 
+        # One-time codes live on the server (hashed), never in the browser cookie
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_logins (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                code_hash TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+
         seed_users = [
             ("admin_demo", "admin@securefin.local", "AdminPass!234", "System_Admin", "MYR 0.00"),
             ("support_demo", "support@securefin.local", "SupportPass!234", "Support_Staff", "MYR 0.00"),
@@ -83,6 +114,17 @@ def init_db():
                     (username, email, generate_password_hash(raw_pw), role, balance),
                 )
         conn.commit()
+
+
+def hash_code(code, token):
+    """Keyed hash of the one-time code so the plaintext code is never stored."""
+    key = app.secret_key.encode("utf-8")
+    return hmac.new(key, f"{token}:{code}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def deliver_code(code):
+    """Prototype only: no email/SMS gateway is connected, so the code is shown on screen."""
+    flash(f"Demo verification code: {code}", "info")
 
 
 def current_db_user():
@@ -126,8 +168,10 @@ def roles_required(*allowed_roles):
 
 
 def validate_password(password):
-    if len(password) < 10:
-        return "Password must be at least 10 characters long."
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return f"Password must be at least {MIN_PASSWORD_LENGTH} characters long."
+    if len(password) > MAX_PASSWORD_LENGTH:
+        return f"Password must be at most {MAX_PASSWORD_LENGTH} characters long."
     if not re.search(r"[A-Z]", password) or not re.search(r"[a-z]", password):
         return "Password must include both uppercase and lowercase letters."
     if not re.search(r"\d", password) or not re.search(r"[^A-Za-z0-9]", password):
@@ -179,7 +223,7 @@ def register():
                     (username, email, generate_password_hash(password)),
                 )
                 conn.commit()
-            write_audit_log("USER_REGISTERED", username, f"email={email} role=Customer")
+            write_audit_log("USER_REGISTERED", username, "role=Customer")
             flash("Account created as Customer. You can sign in now.", "success")
             return redirect(url_for("login"))
         except sqlite3.IntegrityError:
@@ -200,11 +244,14 @@ def login():
                 "SELECT * FROM users WHERE username = ?", (username,)
             ).fetchone()
 
+            if not user:
+                check_password_hash(DUMMY_HASH, password)
+
             if user and user["locked_until"]:
                 lock_dt = datetime.fromisoformat(user["locked_until"])
                 if utc_now() < lock_dt:
                     write_audit_log("LOGIN_LOCKED", username, "account temporarily locked")
-                    flash("Too many failed attempts. Try again in a few minutes.", "danger")
+                    flash(GENERIC_LOGIN_ERROR, "danger")
                     return render_template("login.html")
 
             if user and check_password_hash(user["password_hash"], password):
@@ -214,12 +261,19 @@ def login():
                 )
                 conn.commit()
 
+                # Second step: one-time code stored server-side as a keyed hash
+                conn.execute("DELETE FROM pending_logins WHERE user_id = ?", (user["id"],))
+                token = secrets.token_urlsafe(32)
                 otp_code = f"{secrets.randbelow(1000000):06d}"
+                expires = (utc_now() + timedelta(minutes=OTP_TTL_MINUTES)).isoformat()
+                conn.execute(
+                    "INSERT INTO pending_logins (token, user_id, code_hash, expires_at) VALUES (?, ?, ?, ?)",
+                    (token, user["id"], hash_code(otp_code, token), expires),
+                )
+                conn.commit()
                 session.clear()
-                session["pending_user_id"] = user["id"]
-                session["pending_otp"] = otp_code
-                session["pending_otp_expires"] = (utc_now() + timedelta(minutes=5)).isoformat()
-                session["demo_otp_hint"] = otp_code  # Shown in demo UI (no email service wired)
+                session["pending_token"] = token
+                deliver_code(otp_code)
 
                 write_audit_log("LOGIN_STEP1_OK", username, "awaiting second verification step")
                 return redirect(url_for("verify_code"))
@@ -237,49 +291,63 @@ def login():
                 conn.commit()
 
             write_audit_log("LOGIN_FAILED", username or "unknown", "invalid credentials")
-            flash("Invalid username or password.", "danger")
+            flash(GENERIC_LOGIN_ERROR, "danger")
 
     return render_template("login.html")
 
 
 @app.route("/verify-code", methods=["GET", "POST"])
 def verify_code():
-    pending_user_id = session.get("pending_user_id")
-    pending_otp = session.get("pending_otp")
-    expires_str = session.get("pending_otp_expires")
-    demo_hint = session.get("demo_otp_hint")
-
-    if not pending_user_id or not pending_otp or not expires_str:
+    token = session.get("pending_token")
+    if not token:
         return redirect(url_for("login"))
 
-    if request.method == "POST":
-        entered_code = request.form.get("code", "").strip()
-        if utc_now() > datetime.fromisoformat(expires_str):
+    with get_db() as conn:
+        pending = conn.execute(
+            "SELECT * FROM pending_logins WHERE token = ?", (token,)
+        ).fetchone()
+
+        if not pending or utc_now() > datetime.fromisoformat(pending["expires_at"]):
+            conn.execute("DELETE FROM pending_logins WHERE token = ?", (token,))
+            conn.commit()
             session.clear()
             flash("Verification code expired. Please sign in again.", "warning")
             return redirect(url_for("login"))
 
-        if secrets.compare_digest(entered_code, pending_otp):
-            with get_db() as conn:
+        if request.method == "POST":
+            entered_code = request.form.get("code", "").strip()
+            if secrets.compare_digest(hash_code(entered_code, token), pending["code_hash"]):
                 user = conn.execute(
-                    "SELECT * FROM users WHERE id = ?", (pending_user_id,)
+                    "SELECT * FROM users WHERE id = ?", (pending["user_id"],)
                 ).fetchone()
-            if not user:
+                conn.execute("DELETE FROM pending_logins WHERE token = ?", (token,))
+                conn.commit()
                 session.clear()
+                if not user:
+                    return redirect(url_for("login"))
+                session.permanent = True
+                session["user_id"] = user["id"]
+                session["username"] = user["username"]
+                session["role"] = user["role"]
+                write_audit_log("LOGIN_SUCCESS", user["username"], f"role={user['role']}")
+                return redirect(url_for("dashboard"))
+
+            attempts = pending["attempts"] + 1
+            write_audit_log("OTP_FAILED", f"user_id={pending['user_id']}", f"attempt={attempts}")
+            if attempts >= OTP_MAX_ATTEMPTS:
+                conn.execute("DELETE FROM pending_logins WHERE token = ?", (token,))
+                conn.commit()
+                session.clear()
+                write_audit_log("OTP_LOCKOUT", f"user_id={pending['user_id']}", "too many wrong codes")
+                flash("Too many incorrect codes. Please sign in again.", "danger")
                 return redirect(url_for("login"))
+            conn.execute(
+                "UPDATE pending_logins SET attempts = ? WHERE token = ?", (attempts, token)
+            )
+            conn.commit()
+            flash("Incorrect 6-digit code.", "danger")
 
-            session.clear()
-            session.permanent = True
-            session["user_id"] = user["id"]
-            session["username"] = user["username"]
-            session["role"] = user["role"]
-            write_audit_log("LOGIN_SUCCESS", user["username"], f"role={user['role']}")
-            return redirect(url_for("dashboard"))
-
-        write_audit_log("OTP_FAILED", f"user_id={pending_user_id}", "wrong verification code")
-        flash("Incorrect 6-digit code.", "danger")
-
-    return render_template("verify_code.html", demo_hint=demo_hint)
+    return render_template("verify_code.html")
 
 
 @app.route("/dashboard", methods=["GET", "POST"])
