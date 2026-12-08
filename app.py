@@ -4,8 +4,13 @@ import os
 import re
 import secrets
 import sqlite3
+import smtplib
+import ssl
 import time
 from collections import defaultdict, deque
+from email.message import EmailMessage
+
+import click
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -16,10 +21,12 @@ from flask import (
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 
-load_dotenv()
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.secret_key = os.environ.get("SECRET_KEY")
+if not app.secret_key or len(app.secret_key) < 32:
+    raise RuntimeError("Set SECRET_KEY to a random value in the project’s .env file.")
 app.permanent_session_lifetime = timedelta(minutes=20)
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
@@ -32,6 +39,7 @@ app.config.update(
 DB_NAME = os.environ.get("DATABASE_NAME", "securefin.db")
 AUDIT_LOG_FILE = os.environ.get("AUDIT_LOG_FILE", "audit.log")
 VALID_ROLES = ("Customer", "Support_Staff", "System_Admin")
+RETIRED_DEMO_NAMES = {"cust_demo", "support_demo", "admin_demo"}
 MAX_FAILED_ATTEMPTS = 5
 LOCK_MINUTES = 10
 MIN_PASSWORD_LENGTH = 12
@@ -87,7 +95,7 @@ def get_db():
 
 
 def init_db():
-    """Create tables and seed sample users if the database is empty."""
+    """Create the required tables without provisioning demo users."""
     with get_db() as conn:
         conn.execute(
             """
@@ -117,25 +125,6 @@ def init_db():
             """
         )
 
-        seed_users = [
-            ("admin_demo", "admin@securefin.local", "AdminPass!234", "System_Admin", "MYR 0.00"),
-            ("support_demo", "support@securefin.local", "SupportPass!234", "Support_Staff", "MYR 0.00"),
-            ("cust_demo", "customer@securefin.local", "CustomerPass!234", "Customer", "MYR 4,820.50"),
-        ]
-        for username, email, raw_pw, role, balance in seed_users:
-            existing = conn.execute(
-                "SELECT id FROM users WHERE username = ?", (username,)
-            ).fetchone()
-            if not existing:
-                conn.execute(
-                    """
-                    INSERT INTO users (username, email, password_hash, role, sample_balance)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (username, email, generate_password_hash(raw_pw), role, balance),
-                )
-        conn.commit()
-
 
 def hash_code(code, token):
     """Keyed hash of the one-time code so the plaintext code is never stored."""
@@ -143,9 +132,26 @@ def hash_code(code, token):
     return hmac.new(key, f"{token}:{code}".encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def deliver_code(code):
-    """Prototype only: no email/SMS gateway is connected, so the code is shown on screen."""
-    flash(f"Demo verification code: {code}", "info")
+def deliver_code(address, code):
+    """Deliver the verification code over SMTP with certificate validation."""
+    username = os.environ.get("SMTP_USERNAME", "").strip()
+    password = os.environ.get("SMTP_APP_PASSWORD", "").replace(" ", "")
+    if not username or not password:
+        raise ValueError("SMTP credentials have not been configured.")
+
+    message = EmailMessage()
+    message["From"] = username
+    message["To"] = address
+    message["Subject"] = "Your SecureFin verification code"
+    message.set_content(
+        f"Your SecureFin code is {code}. It expires in {OTP_TTL_MINUTES} minutes. "
+        "If you did not try to sign in, you can ignore this message."
+    )
+    host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+    port = int(os.environ.get("SMTP_PORT", "465"))
+    with smtplib.SMTP_SSL(host, port, timeout=10, context=ssl.create_default_context()) as smtp:
+        smtp.login(username, password)
+        smtp.send_message(message)
 
 
 def current_db_user():
@@ -242,6 +248,12 @@ def index():
     return redirect(url_for("login"))
 
 
+def valid_email(address):
+    return len(address) <= 254 and bool(re.fullmatch(
+        r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", address
+    ))
+
+
 @app.route("/register", methods=["GET", "POST"])
 def register():
     if request.method == "POST":
@@ -249,11 +261,11 @@ def register():
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
 
-        if not re.match(r"^[a-zA-Z0-9_]{3,20}$", username):
+        if not re.fullmatch(r"[a-zA-Z0-9_]{3,20}", username) or username.lower() in RETIRED_DEMO_NAMES:
             flash("Username must be 3-20 letters, numbers, or underscores.", "danger")
             return render_template("register.html")
 
-        if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        if not valid_email(email):
             flash("Please enter a valid email address.", "danger")
             return render_template("register.html")
 
@@ -296,6 +308,8 @@ def login():
                 "SELECT * FROM users WHERE username = ?", (username,)
             ).fetchone()
 
+            if user and user["username"] in RETIRED_DEMO_NAMES:
+                user = None
             if not user:
                 check_password_hash(DUMMY_HASH, password)
 
@@ -324,8 +338,15 @@ def login():
                 )
                 conn.commit()
                 session.clear()
+                try:
+                    deliver_code(user["email"], otp_code)
+                except (OSError, smtplib.SMTPException, ValueError):
+                    conn.execute("DELETE FROM pending_logins WHERE token = ?", (token,))
+                    conn.commit()
+                    write_audit_log("OTP_DELIVERY_FAILED", username, "email delivery failed")
+                    flash("Could not send a verification email. Please try again later.", "danger")
+                    return render_template("login.html"), 503
                 session["pending_token"] = token
-                deliver_code(otp_code)
 
                 write_audit_log("LOGIN_STEP1_OK", username, "awaiting second verification step")
                 return redirect(url_for("verify_code"))
@@ -378,7 +399,7 @@ def verify_code():
                 conn.execute("DELETE FROM pending_logins WHERE token = ?", (token,))
                 conn.commit()
                 session.clear()
-                if not user:
+                if not user or user["username"] in RETIRED_DEMO_NAMES:
                     return redirect(url_for("login"))
                 session.permanent = True
                 session["user_id"] = user["id"]
@@ -514,6 +535,32 @@ def too_many_requests(_error):
 @app.errorhandler(500)
 def server_error(_error):
     return render_template("base.html", error_msg="500 Internal Server Error. The incident has been recorded."), 500
+
+
+@app.cli.command("create-staff")
+@click.argument("role", type=click.Choice(["Support_Staff", "System_Admin"]))
+def create_staff(role):
+    """Create a staff account from the local command line."""
+    username = click.prompt("Username").strip()
+    email = click.prompt("Email").strip().lower()
+    password = click.prompt("Password", hide_input=True, confirmation_prompt=True)
+    if not re.fullmatch(r"[a-zA-Z0-9_]{3,20}", username) or username.lower() in RETIRED_DEMO_NAMES:
+        raise click.ClickException("Choose a new username with 3–20 letters, digits or underscores.")
+    if not valid_email(email):
+        raise click.ClickException("Enter a valid email address.")
+    error = validate_password(password)
+    if error:
+        raise click.ClickException(error)
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO users (username, email, password_hash, role) VALUES (?, ?, ?, ?)",
+                (username, email, generate_password_hash(password), role),
+            )
+    except sqlite3.IntegrityError as exc:
+        raise click.ClickException("That username or email is already in use.") from exc
+    write_audit_log("STAFF_CREATED", "local_operator", f"username={username} role={role}")
+    click.echo(f"Created {username} as {role}.")
 
 
 init_db()
