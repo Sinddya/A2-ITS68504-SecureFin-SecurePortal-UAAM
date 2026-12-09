@@ -28,7 +28,7 @@
   <nav>
     <strong>SecureFin Portal — UAAM</strong>
     <div>
-      {% if session.get("user_id") %}
+      {% if session.get("auth_token") %}
         <a href="{{ url_for('dashboard') }}">Dashboard</a>
         <a href="{{ url_for('support_only') }}">Support Lookup</a>
         <form method="POST" action="{{ url_for('logout') }}" class="inline">
