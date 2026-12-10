@@ -27,6 +27,7 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY")
 if not app.secret_key or len(app.secret_key) < 32:
     raise RuntimeError("Set SECRET_KEY to a random value in the project’s .env file.")
+production = os.environ.get("SECUREFIN_ENV") == "production"
 app.permanent_session_lifetime = timedelta(minutes=20)
 app.config.update(
     SESSION_COOKIE_NAME="securefin_session",
@@ -36,6 +37,9 @@ app.config.update(
     SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "false").lower() == "true",
     MAX_CONTENT_LENGTH=16 * 1024,  # reject oversized requests
 )
+
+if production and not app.config["SESSION_COOKIE_SECURE"]:
+    raise RuntimeError("Production requires SESSION_COOKIE_SECURE=true and HTTPS ingress.")
 
 DB_NAME = os.environ.get("DATABASE_NAME", "securefin.db")
 AUDIT_LOG_FILE = os.environ.get("AUDIT_LOG_FILE", "audit.log")
@@ -70,8 +74,11 @@ def write_audit_log(event_type, actor, details):
         f"{utc_now().isoformat()} | {sanitize_log_value(event_type)} | "
         f"actor={sanitize_log_value(actor)} | {sanitize_log_value(details, 300)}\n"
     )
-    with open(AUDIT_LOG_FILE, "a", encoding="utf-8") as log_file:
+    fd = os.open(AUDIT_LOG_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as log_file:
         log_file.write(line)
+    if production:
+        print(line, end="", flush=True)
 
 
 def rate_limited(key):
@@ -99,6 +106,12 @@ def get_db():
 
 def init_db():
     """Create the required tables without provisioning demo users."""
+    for path in (DB_NAME, AUDIT_LOG_FILE):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
     with closing(get_db()) as conn, conn:
         conn.execute(
             """
@@ -264,6 +277,8 @@ def csrf_protect():
 
 @app.after_request
 def set_security_headers(response):
+    if production:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
