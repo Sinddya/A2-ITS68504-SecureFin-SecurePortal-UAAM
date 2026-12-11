@@ -1,0 +1,27 @@
+# ASVS 4.0.3 compliance mapping (Q3.2)
+
+This table lists the secure-coding requirements the prototype implements, where to find each one in the code, and the automated test (or manual check) that exercises it. It is a source mapping for this classroom prototype, not a certification. Requirement wording is summarised; check each ID against the ASVS 4.0.3 document.
+
+| # | ASVS ID | Requirement (summary) | How the prototype meets it | Where in `app.py` | Test or manual check |
+|---|---|---|---|---|---|
+| 1 | 5.1.3 | Input validated with allow-lists | Username must match `[a-zA-Z0-9_]{3,20}`; email checked by `valid_email()`; password length and character classes checked; role must be in `VALID_ROLES`; target user id must be digits | `register()`, `valid_email()`, `validate_password()`, dashboard role-change handler | `test_weak_password_is_rejected`; manual: register with username `ab` and with an invalid email |
+| 2 | 5.3.4 | Parameterised queries | Every SQL statement binds user input with `?` placeholders | login, registration, role change, session lookup | `test_sql_injection_in_login_does_not_authenticate` |
+| 3 | 5.3.3 | Output encoding | Jinja2 auto-escaping; no `\|safe` filter in any template | `templates/*.html` | manual: register a username/email containing `<b>` and check it displays as text |
+| 4 | 2.1.1, 2.1.2 | Password length rules | At least 12 and at most 128 characters, plus upper, lower, digit and symbol | `validate_password()` | `test_weak_password_is_rejected` |
+| 5 | 2.4.1 | Passwords salted and hashed with an approved function | Werkzeug `generate_password_hash` (scrypt, random salt), also used by `create-staff` | `register()`, `create_staff()` | `test_registration_creates_customer_with_hashed_password` |
+| 6 | 2.2.1 | Anti-automation and brute-force protection | Account lockout after 5 failures for 10 minutes; at most 5 code attempts per challenge; at most 20 attempts per 5 minutes per address, stored in SQLite | `login()`, `verify_code()`, `rate_limited()` | `test_lockout_after_five_failed_passwords`, `test_five_wrong_codes_force_new_login`, `test_login_rate_limit_returns_429` |
+| 7 | 2.8 (one-time verifier) | Second factor code handled safely | Code is 6 digits from `secrets`, valid 5 minutes, stored only as a token-bound HMAC-SHA256, compared in constant time, emailed to the account address and never shown or flashed in the browser | `login()`, `hash_code()`, `deliver_code()`, `verify_code()` | `test_code_sent_to_registered_address_without_browser_disclosure`, `test_send_failure_stops_sign_in`, `test_second_step_is_required_before_access` |
+| 8 | 3.2.1 | New session token on authentication | After the code is verified the old session is cleared and a new random token is issued; only its SHA-256 hash is stored in the database | `verify_code()`, `session_hash()` | `test_second_step_is_required_before_access` |
+| 9 | 3.3.1 | Logout and role changes end sessions | Logout deletes the server-side session; changing a user's role deletes that user's sessions and pending codes; sessions last 20 minutes | `revoke_session()`, `logout()`, dashboard role-change handler | `test_logout_requires_post_and_ends_session` |
+| 10 | 3.4.1, 3.4.2, 3.4.3 | Cookie flags | HttpOnly and SameSite=Lax always; Secure is set through `SESSION_COOKIE_SECURE`, and production mode refuses to start without it | `app.config.update(...)` | `test_session_cookie_flags` |
+| 11 | 4.1.1 | Access control enforced on the server | Role is re-read from the database on every request; `login_required` and `roles_required` guard routes; support staff queries exclude balances; a non-admin POST to the role-change handler returns 403 | `current_db_user()`, `login_required`, `roles_required`, `dashboard()`, `support_only()` | `test_dashboard_requires_login`, `test_customer_gets_403_on_support_page`, `test_support_staff_never_see_balances`, `test_role_change_needs_reauthentication`, `test_admin_cannot_change_own_role` |
+| 12 | 4.2.2 | Anti-CSRF | Per-session token required on every POST; logout is POST-only | `csrf_token()`, `csrf_protect()` | `test_post_without_csrf_token_is_rejected` |
+| 13 | 7.1.1 | No credentials in logs | The audit log records events, actors and details but never passwords or codes | `write_audit_log()` | `test_passwords_never_written_to_audit_log` |
+| 14 | 7.3.1 | Log injection prevented | Control characters and newlines are replaced before writing; the log file is created with owner-only permissions | `sanitize_log_value()`, `write_audit_log()` | `test_audit_log_neutralises_injected_lines` |
+| 15 | 7.4.1 | Generic error messages | One identical login message for unknown user, wrong password and locked account (with a dummy hash check so timing does not reveal usernames); email-delivery failure shows a generic message; custom 400/403/404/429/500 pages | `GENERIC_LOGIN_ERROR`, `login()`, error handlers | `test_same_message_for_unknown_user_and_wrong_password`, `test_send_failure_stops_sign_in` |
+| 16 | 14.4.3, 14.4.4 | CSP and nosniff headers | Set on every response, with HSTS added in production mode | `set_security_headers()` | `test_security_headers_present` |
+
+## Limits of this evidence
+
+- The tests mock email delivery, so they do not prove a real Gmail message was sent. Show a live login with screenshots or a short recording.
+- TLS, encrypted storage and backups, and tamper-proof log retention are production controls that this local prototype does not provide. See the README for the production profile.
