@@ -2,7 +2,7 @@
 
 Flask prototype of SecureFin's User Authentication & Authorisation Module: customer registration, email verification at sign-in and role-based portal access (Customer, Support_Staff, System_Admin).
 
-Developed and tested on macOS with Spyder. Other platforms are untested.
+Developed and tested on macOS with Spyder. Steps for Windows follow the macOS steps.
 
 ## Run from Spyder on macOS
 
@@ -23,6 +23,29 @@ Developed and tested on macOS with Spyder. Other platforms are untested.
 6. Register with an email inbox you can access. Sign in with your SecureFin username and password. After the password check, the app emails a six-digit code to the registered address. Check the inbox and Spam, then enter the code in the browser within five minutes. Registering does not send a code.
 
 The Gmail address in `.env` is only the sender. Users receive mail at the address on their SecureFin account. The browser shows only instructions and a form, never the code. SMTP failures stop the sign-in and record a generic audit event.
+
+## Run on Windows
+
+Use Command Prompt or PowerShell in the project folder (open the folder in File Explorer, click the address bar, type `cmd` and press Enter). Python 3 must be installed from python.org.
+
+```bat
+py -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+copy .env.example .env
+.venv\Scripts\python -c "import secrets; print(secrets.token_hex(32))"
+notepad .env
+```
+
+Fill in `.env` exactly as in step 3 above (`SECRET_KEY`, `SMTP_USERNAME`, `SMTP_APP_PASSWORD`). Then start the app and open http://127.0.0.1:5000:
+
+```bat
+.venv\Scripts\python app.py
+```
+
+- **Spyder on Windows:** install the kernel package with `.venv\Scripts\python -m pip install "spyder-kernels>=3.1,<3.2"`, then in Preferences, Python interpreter, select `.venv\Scripts\python.exe` and restart the kernel.
+- **Staff accounts:** `.venv\Scripts\python -m flask --app app create-staff System_Admin`
+- **Tests:** `.venv\Scripts\python run_tests.py`
+- **Files:** Windows does not use the owner-only file permission step (it is skipped automatically), so protect the project folder with normal Windows account permissions.
 
 ## Staff accounts
 
@@ -54,9 +77,11 @@ Settings are read from `.env` (copy `.env.example`). Never commit `.env`.
 - **Sessions and access control:** logout revokes the session on the server. Role changes revoke the affected account's active sessions and pending challenges. Role and CSRF checks are enforced on the server.
 - **Rate limits:** address-based limits use SQLite transactions and are shared across workers using the same database on one host. The separate account lockout and code-attempt limits remain. A multi-host deployment needs shared authoritative storage and trusted client-address handling at the ingress.
 - **Key storage and TLS:** for staging, put the WSGI app behind HTTPS, keep the backend private, inject `SECRET_KEY` and the SMTP credentials through deployment secret management, and set `SECUREFIN_ENV=production` and `SESSION_COOKIE_SECURE=true`. Do not expose the Spyder development server. Configure the proxy to validate and control forwarded headers before using them for client-address accounting.
-- **Files and logs:** the local database and log files use owner-only permissions. Production still needs encrypted volumes and backups, managed key storage and a protected log collector. Production mode also sends audit events to stdout so a supervisor can forward them. Local file permissions do not make logs immutable.
+- **Files and logs:** on macOS and Linux the local database and log files use owner-only permissions. Production still needs encrypted volumes and backups, managed key storage and a protected log collector. Production mode also sends audit events to stdout so a supervisor can forward them. Local file permissions do not make logs immutable.
 - **Limits:** email codes are a demonstration of email-based verification. Use a phishing-resistant authenticator such as WebAuthn for production sign-in. The demo has no password-reset flow.
 
 ## Validation
 
-Run `./.venv/bin/python run_tests.py` (or open `run_tests.py` in Spyder and click Run). The 21 tests use a temporary database and mocked email, so they run without Gmail. `ASVS_MAPPING.md` lists the ASVS requirements covered and the test for each.
+The 21 tests use a temporary database and mocked email delivery, so they run without Gmail. In Spyder, open `run_tests.py` and click Run, or from Terminal use `./.venv/bin/python run_tests.py`.
+
+`ASVS_MAPPING.md` lists the OWASP ASVS requirements the prototype implements, where each is in the code and which test covers it. A live sign-in needs working sender credentials on your Mac, so the report includes screenshots of it. Use synthetic test accounts and redact email addresses, cookies and codes in screenshots.
