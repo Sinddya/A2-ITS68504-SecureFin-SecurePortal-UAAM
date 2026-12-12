@@ -4,8 +4,13 @@ import os
 import re
 import secrets
 import sqlite3
+import smtplib
+import ssl
 import time
-from collections import defaultdict, deque
+from contextlib import closing
+from email.message import EmailMessage
+
+import click
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -16,12 +21,16 @@ from flask import (
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 
-load_dotenv()
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.secret_key = os.environ.get("SECRET_KEY")
+if not app.secret_key or len(app.secret_key) < 32:
+    raise RuntimeError("Set SECRET_KEY to a random value in the project’s .env file.")
+production = os.environ.get("SECUREFIN_ENV") == "production"
 app.permanent_session_lifetime = timedelta(minutes=20)
 app.config.update(
+    SESSION_COOKIE_NAME="securefin_session",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     # Set SESSION_COOKIE_SECURE=true in .env when the app is served over HTTPS/TLS
@@ -29,9 +38,13 @@ app.config.update(
     MAX_CONTENT_LENGTH=16 * 1024,  # reject oversized requests
 )
 
+if production and not app.config["SESSION_COOKIE_SECURE"]:
+    raise RuntimeError("Production requires SESSION_COOKIE_SECURE=true and HTTPS ingress.")
+
 DB_NAME = os.environ.get("DATABASE_NAME", "securefin.db")
 AUDIT_LOG_FILE = os.environ.get("AUDIT_LOG_FILE", "audit.log")
 VALID_ROLES = ("Customer", "Support_Staff", "System_Admin")
+RETIRED_DEMO_NAMES = {"cust_demo", "support_demo", "admin_demo"}
 MAX_FAILED_ATTEMPTS = 5
 LOCK_MINUTES = 10
 MIN_PASSWORD_LENGTH = 12
@@ -61,34 +74,45 @@ def write_audit_log(event_type, actor, details):
         f"{utc_now().isoformat()} | {sanitize_log_value(event_type)} | "
         f"actor={sanitize_log_value(actor)} | {sanitize_log_value(details, 300)}\n"
     )
-    with open(AUDIT_LOG_FILE, "a", encoding="utf-8") as log_file:
+    fd = os.open(AUDIT_LOG_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as log_file:
         log_file.write(line)
-
-
-RATE_BUCKETS = defaultdict(deque)
+    if production:
+        print(line, end="", flush=True)
 
 
 def rate_limited(key):
-    """Simple in-memory sliding-window limiter (per process; resets on restart)."""
-    now = time.monotonic()
-    bucket = RATE_BUCKETS[key]
-    while bucket and now - bucket[0] > RATE_LIMIT_WINDOW_SECONDS:
-        bucket.popleft()
-    if len(bucket) >= RATE_LIMIT_MAX:
-        return True
-    bucket.append(now)
+    """Share sliding-window counters across workers using the same SQLite file."""
+    now = time.time()
+    with closing(get_db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM rate_attempts WHERE recorded_at <= ?", (
+            now - RATE_LIMIT_WINDOW_SECONDS,
+        ))
+        count = conn.execute(
+            "SELECT COUNT(*) FROM rate_attempts WHERE bucket = ?", (key,)
+        ).fetchone()[0]
+        if count >= RATE_LIMIT_MAX:
+            return True
+        conn.execute("INSERT INTO rate_attempts VALUES (?, ?)", (key, now))
     return False
 
 
 def get_db():
-    conn = sqlite3.connect(DB_NAME)
+    conn = sqlite3.connect(DB_NAME, timeout=10)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def init_db():
-    """Create tables and seed sample users if the database is empty."""
-    with get_db() as conn:
+    """Create the required tables without provisioning demo users."""
+    for path in (DB_NAME, AUDIT_LOG_FILE):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    with closing(get_db()) as conn, conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -117,24 +141,30 @@ def init_db():
             """
         )
 
-        seed_users = [
-            ("admin_demo", "admin@securefin.local", "AdminPass!234", "System_Admin", "MYR 0.00"),
-            ("support_demo", "support@securefin.local", "SupportPass!234", "Support_Staff", "MYR 0.00"),
-            ("cust_demo", "customer@securefin.local", "CustomerPass!234", "Customer", "MYR 4,820.50"),
-        ]
-        for username, email, raw_pw, role, balance in seed_users:
-            existing = conn.execute(
-                "SELECT id FROM users WHERE username = ?", (username,)
-            ).fetchone()
-            if not existing:
-                conn.execute(
-                    """
-                    INSERT INTO users (username, email, password_hash, role, sample_balance)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (username, email, generate_password_hash(raw_pw), role, balance),
-                )
-        conn.commit()
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                expires_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS auth_sessions_user ON auth_sessions(user_id);
+            CREATE TABLE IF NOT EXISTS rate_attempts (
+                bucket TEXT NOT NULL,
+                recorded_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS rate_attempts_bucket ON rate_attempts(bucket);
+            CREATE INDEX IF NOT EXISTS rate_attempts_time ON rate_attempts(recorded_at);
+        """)
+
+
+def session_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def revoke_session(conn):
+    token = session.get("auth_token")
+    if token:
+        conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (session_hash(token),))
 
 
 def hash_code(code, token):
@@ -143,18 +173,41 @@ def hash_code(code, token):
     return hmac.new(key, f"{token}:{code}".encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def deliver_code(code):
-    """Prototype only: no email/SMS gateway is connected, so the code is shown on screen."""
-    flash(f"Demo verification code: {code}", "info")
+def deliver_code(address, code):
+    """Deliver the verification code over SMTP with certificate validation."""
+    username = os.environ.get("SMTP_USERNAME", "").strip()
+    password = os.environ.get("SMTP_APP_PASSWORD", "").replace(" ", "")
+    if not username or not password:
+        raise ValueError("SMTP credentials have not been configured.")
+
+    message = EmailMessage()
+    message["From"] = username
+    message["To"] = address
+    message["Subject"] = "Your SecureFin verification code"
+    message.set_content(
+        f"Your SecureFin code is {code}. It expires in {OTP_TTL_MINUTES} minutes. "
+        "If you did not try to sign in, you can ignore this message."
+    )
+    host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+    port = int(os.environ.get("SMTP_PORT", "465"))
+    with smtplib.SMTP_SSL(host, port, timeout=10, context=ssl.create_default_context()) as smtp:
+        smtp.login(username, password)
+        smtp.send_message(message)
 
 
 def current_db_user():
-    """Re-read the user from the database on every request so role/lock changes apply immediately."""
-    user_id = session.get("user_id")
-    if not user_id:
+    token = session.get("auth_token")
+    if not token:
         return None
-    with get_db() as conn:
-        return conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    with closing(get_db()) as conn:
+        user = conn.execute(
+            """SELECT u.* FROM auth_sessions s JOIN users u ON u.id = s.user_id
+               WHERE s.token_hash = ? AND s.expires_at > ?""",
+            (session_hash(token), time.time()),
+        ).fetchone()
+    if user and user["username"] not in RETIRED_DEMO_NAMES and user["role"] in VALID_ROLES:
+        return user
+    return None
 
 
 def login_required(func):
@@ -218,12 +271,14 @@ def csrf_protect():
         sent = request.form.get("csrf_token", "").encode("utf-8")
         expected = session.get("_csrf_token", "").encode("utf-8")
         if not expected or not secrets.compare_digest(sent, expected):
-            write_audit_log("CSRF_FAILED", session.get("username", "anonymous"), f"path={request.path}")
+            write_audit_log("CSRF_FAILED", "anonymous", f"path={request.path}")
             abort(400)
 
 
 @app.after_request
 def set_security_headers(response):
+    if production:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -242,6 +297,12 @@ def index():
     return redirect(url_for("login"))
 
 
+def valid_email(address):
+    return len(address) <= 254 and bool(re.fullmatch(
+        r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", address
+    ))
+
+
 @app.route("/register", methods=["GET", "POST"])
 def register():
     if request.method == "POST":
@@ -249,11 +310,11 @@ def register():
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
 
-        if not re.match(r"^[a-zA-Z0-9_]{3,20}$", username):
+        if not re.fullmatch(r"[a-zA-Z0-9_]{3,20}", username) or username.lower() in RETIRED_DEMO_NAMES:
             flash("Username must be 3-20 letters, numbers, or underscores.", "danger")
             return render_template("register.html")
 
-        if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        if not valid_email(email):
             flash("Please enter a valid email address.", "danger")
             return render_template("register.html")
 
@@ -263,7 +324,7 @@ def register():
             return render_template("register.html")
 
         try:
-            with get_db() as conn:
+            with closing(get_db()) as conn, conn:
                 conn.execute(
                     """
                     INSERT INTO users (username, email, password_hash, role, sample_balance)
@@ -291,11 +352,13 @@ def login():
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
 
-        with get_db() as conn:
+        with closing(get_db()) as conn, conn:
             user = conn.execute(
                 "SELECT * FROM users WHERE username = ?", (username,)
             ).fetchone()
 
+            if user and user["username"] in RETIRED_DEMO_NAMES:
+                user = None
             if not user:
                 check_password_hash(DUMMY_HASH, password)
 
@@ -322,10 +385,18 @@ def login():
                     "INSERT INTO pending_logins (token, user_id, code_hash, expires_at) VALUES (?, ?, ?, ?)",
                     (token, user["id"], hash_code(otp_code, token), expires),
                 )
+                revoke_session(conn)
                 conn.commit()
                 session.clear()
+                try:
+                    deliver_code(user["email"], otp_code)
+                except (OSError, smtplib.SMTPException, ValueError):
+                    conn.execute("DELETE FROM pending_logins WHERE token = ?", (token,))
+                    conn.commit()
+                    write_audit_log("OTP_DELIVERY_FAILED", username, "email delivery failed")
+                    flash("Could not send a verification email. Please try again later.", "danger")
+                    return render_template("login.html"), 503
                 session["pending_token"] = token
-                deliver_code(otp_code)
 
                 write_audit_log("LOGIN_STEP1_OK", username, "awaiting second verification step")
                 return redirect(url_for("verify_code"))
@@ -354,7 +425,13 @@ def verify_code():
     if not token:
         return redirect(url_for("login"))
 
-    with get_db() as conn:
+    if request.method == "POST" and rate_limited(f"verify:{request.remote_addr}"):
+        write_audit_log("RATE_LIMITED", "anonymous", "too many code attempts from one address")
+        abort(429)
+
+    with closing(get_db()) as conn, conn:
+        if request.method == "POST":
+            conn.execute("BEGIN IMMEDIATE")
         pending = conn.execute(
             "SELECT * FROM pending_logins WHERE token = ?", (token,)
         ).fetchone()
@@ -367,23 +444,25 @@ def verify_code():
             return redirect(url_for("login"))
 
         if request.method == "POST":
-            if rate_limited(f"verify:{request.remote_addr}"):
-                write_audit_log("RATE_LIMITED", f"user_id={pending['user_id']}", "too many code attempts from one address")
-                abort(429)
             entered_code = request.form.get("code", "").strip()
             if secrets.compare_digest(hash_code(entered_code, token), pending["code_hash"]):
                 user = conn.execute(
                     "SELECT * FROM users WHERE id = ?", (pending["user_id"],)
                 ).fetchone()
                 conn.execute("DELETE FROM pending_logins WHERE token = ?", (token,))
-                conn.commit()
                 session.clear()
-                if not user:
+                if not user or user["username"] in RETIRED_DEMO_NAMES:
                     return redirect(url_for("login"))
+                auth_token = secrets.token_urlsafe(32)
+                conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (time.time(),))
+                conn.execute(
+                    "INSERT INTO auth_sessions VALUES (?, ?, ?)",
+                    (session_hash(auth_token), user["id"],
+                     time.time() + app.permanent_session_lifetime.total_seconds()),
+                )
+                conn.commit()
                 session.permanent = True
-                session["user_id"] = user["id"]
-                session["username"] = user["username"]
-                session["role"] = user["role"]
+                session["auth_token"] = auth_token
                 write_audit_log("LOGIN_SUCCESS", user["username"], f"role={user['role']}")
                 return redirect(url_for("dashboard"))
 
@@ -409,10 +488,15 @@ def verify_code():
 @login_required
 def dashboard():
     user = current_db_user()
+    if not user:
+        return redirect(url_for("login"))
+    if request.method == "POST" and user["role"] != "System_Admin":
+        write_audit_log("ACCESS_DENIED", user["username"], "role change requires System_Admin")
+        abort(403)
     all_users = []
 
-    with get_db() as conn:
-        if user["role"] == "System_Admin" and request.method == "POST":
+    with closing(get_db()) as conn, conn:
+        if request.method == "POST":
             target_id = request.form.get("target_user_id", "").strip()
             new_role = request.form.get("new_role", "").strip()
             confirm_password = request.form.get("confirm_password", "")
@@ -440,6 +524,8 @@ def dashboard():
                     conn.execute(
                         "UPDATE users SET role = ? WHERE id = ?", (new_role, target["id"])
                     )
+                    conn.execute("DELETE FROM auth_sessions WHERE user_id = ?", (target["id"],))
+                    conn.execute("DELETE FROM pending_logins WHERE user_id = ?", (target["id"],))
                     conn.commit()
                     write_audit_log(
                         "ROLE_CHANGED",
@@ -474,7 +560,7 @@ def dashboard():
 @roles_required("Support_Staff", "System_Admin")
 def support_only():
     user = current_db_user()
-    with get_db() as conn:
+    with closing(get_db()) as conn, conn:
         customers = conn.execute(
             "SELECT id, username, email, role FROM users WHERE role = 'Customer' ORDER BY id"
         ).fetchall()
@@ -484,8 +570,11 @@ def support_only():
 @app.route("/logout", methods=["POST"])
 @login_required
 def logout():
-    username = session.get("username", "unknown")
+    user = current_db_user()
+    with closing(get_db()) as conn, conn:
+        revoke_session(conn)
     session.clear()
+    username = user["username"] if user else "unknown"
     write_audit_log("LOGOUT", username, "session cleared")
     flash("Signed out.", "info")
     return redirect(url_for("login"))
@@ -514,6 +603,32 @@ def too_many_requests(_error):
 @app.errorhandler(500)
 def server_error(_error):
     return render_template("base.html", error_msg="500 Internal Server Error. The incident has been recorded."), 500
+
+
+@app.cli.command("create-staff")
+@click.argument("role", type=click.Choice(["Support_Staff", "System_Admin"]))
+def create_staff(role):
+    """Create a staff account from the local command line."""
+    username = click.prompt("Username").strip()
+    email = click.prompt("Email").strip().lower()
+    password = click.prompt("Password", hide_input=True, confirmation_prompt=True)
+    if not re.fullmatch(r"[a-zA-Z0-9_]{3,20}", username) or username.lower() in RETIRED_DEMO_NAMES:
+        raise click.ClickException("Choose a new username with 3–20 letters, digits or underscores.")
+    if not valid_email(email):
+        raise click.ClickException("Enter a valid email address.")
+    error = validate_password(password)
+    if error:
+        raise click.ClickException(error)
+    try:
+        with closing(get_db()) as conn, conn:
+            conn.execute(
+                "INSERT INTO users (username, email, password_hash, role) VALUES (?, ?, ?, ?)",
+                (username, email, generate_password_hash(password), role),
+            )
+    except sqlite3.IntegrityError as exc:
+        raise click.ClickException("That username or email is already in use.") from exc
+    write_audit_log("STAFF_CREATED", "local_operator", f"username={username} role={role}")
+    click.echo(f"Created {username} as {role}.")
 
 
 init_db()
